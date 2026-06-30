@@ -281,14 +281,18 @@ def get_best_model(results, X_test, y_test):
     return best_name, best_model, best_score
 
 
-def save_model(model, model_name="best_model", directory=None):
+def save_model(model, scaler=None, encoders=None, model_name="best_model", directory=None):
     """
-    Save a trained model to disk using joblib.
+    Save a trained model and preprocessing bundle to disk using joblib.
 
     Parameters
     ----------
     model : object
         Trained model to save.
+    scaler : StandardScaler, optional
+        Fitted scaler.
+    encoders : dict, optional
+        Fitted encoders.
     model_name : str
         Filename (without extension).
     directory : str, optional
@@ -299,12 +303,17 @@ def save_model(model, model_name="best_model", directory=None):
 
     os.makedirs(directory, exist_ok=True)
     filepath = os.path.join(directory, f"{model_name}.pkl")
-    joblib.dump(model, filepath)
-    print(f"💾 Model saved to: {filepath}")
+    payload = {
+        "model": model,
+        "scaler": scaler,
+        "encoders": encoders
+    }
+    joblib.dump(payload, filepath)
+    print(f"💾 Model bundle (model + scaler + encoders) saved to: {filepath}")
     return filepath
 
 
-def training_pipeline(df, target_col="Loan_Amount_Requested", tune=True):
+def training_pipeline(df, target_col="Loan_Amount_Requested", tune=True, scaler=None, encoders=None):
     """
     Run the full training pipeline:
     1. Split data
@@ -320,6 +329,10 @@ def training_pipeline(df, target_col="Loan_Amount_Requested", tune=True):
         Target column name.
     tune : bool
         Whether to perform hyperparameter tuning.
+    scaler : StandardScaler, optional
+        Fitted scaler.
+    encoders : dict, optional
+        Fitted encoders.
 
     Returns
     -------
@@ -346,8 +359,8 @@ def training_pipeline(df, target_col="Loan_Amount_Requested", tune=True):
     # Step 4: Select best model
     best_name, best_model, best_score = get_best_model(results, X_test, y_test)
 
-    # Step 5: Save best model
-    model_path = save_model(best_model)
+    # Step 5: Save best model bundle
+    model_path = save_model(best_model, scaler=scaler, encoders=encoders)
 
     # Package results
     pipeline_results = {

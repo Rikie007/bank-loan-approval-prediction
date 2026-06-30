@@ -224,13 +224,13 @@ def scale_features(df, target_col=None, scaler=None, exclude_cols=None):
     return df, scaler
 
 
-def preprocess_pipeline(df, target_col=TARGET_COL, fit_encoders=None, scaler=None):
+def preprocess_pipeline(df, target_col=TARGET_COL, fit_encoders=None, scaler=None, scale=True):
     """
-    Run the full preprocessing pipeline:
+    Run the preprocessing pipeline:
     1. Handle missing values
     2. Handle outliers
     3. Encode categorical features
-    4. Scale numerical features
+    4. Scale numerical features (optional)
 
     Parameters
     ----------
@@ -242,11 +242,13 @@ def preprocess_pipeline(df, target_col=TARGET_COL, fit_encoders=None, scaler=Non
         Pre-fitted encoders for transform mode.
     scaler : StandardScaler, optional
         Pre-fitted scaler for transform mode.
+    scale : bool, default True
+        Whether to scale numerical features.
 
     Returns
     -------
-    tuple of (pd.DataFrame, dict, StandardScaler)
-        Processed DataFrame, encoders dict, and fitted scaler.
+    tuple of (pd.DataFrame, dict, StandardScaler or None)
+        Processed DataFrame, encoders dict, and fitted scaler (or None).
     """
     print("\n" + "=" * 60)
     print("⚙️  PREPROCESSING PIPELINE")
@@ -265,8 +267,12 @@ def preprocess_pipeline(df, target_col=TARGET_COL, fit_encoders=None, scaler=Non
     # Step 3: Encoding
     df, encoders = encode_features(df, fit_encoders=fit_encoders)
 
-    # Step 4: Scaling
-    df, scaler = scale_features(df, target_col=target_col, scaler=scaler)
+    # Step 4: Scaling (optional)
+    if scale:
+        df, scaler = scale_features(df, target_col=target_col, scaler=scaler)
+    else:
+        scaler = None
+        print("   ↳ Scaling skipped as requested")
 
     print(f"\n✅ Preprocessing complete. Final shape: {df.shape}")
     return df, encoders, scaler

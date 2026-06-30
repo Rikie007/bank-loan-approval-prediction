@@ -171,18 +171,26 @@ COMPARISON_CSV = os.path.join(os.path.dirname(__file__), "..", "plots", "model_c
 
 
 @st.cache_resource
-def load_model():
-    """Load the saved best model from disk."""
+def load_model_bundle():
+    """Load the saved best model bundle from disk."""
     try:
-        model = joblib.load(MODEL_PATH)
-        return model, None
+        bundle = joblib.load(MODEL_PATH)
+        if isinstance(bundle, dict) and "model" in bundle:
+            return bundle, None
+        return {"model": bundle, "scaler": None, "encoders": {}}, None
     except FileNotFoundError:
         return None, "Model file not found. Please train the model first."
     except Exception as e:
         return None, f"Error loading model: {e}"
 
 
-model, model_error = load_model()
+bundle, model_error = load_model_bundle()
+if bundle is not None:
+    model = bundle["model"]
+    scaler = bundle["scaler"]
+    encoders = bundle["encoders"]
+else:
+    model, scaler, encoders = None, None, None
 
 # ─────────────────────────── SIDEBAR ───────────────────────────────
 with st.sidebar:
@@ -212,6 +220,10 @@ with st.sidebar:
             st.caption(f"Features: {len(model.feature_names_in_)}")
         if hasattr(model, "n_estimators"):
             st.caption(f"Estimators: {model.n_estimators}")
+        if scaler is not None:
+            st.caption("Scaler: StandardScaler loaded")
+        if encoders:
+            st.caption(f"Encoders: {len(encoders)} LabelEncoders loaded")
     else:
         st.warning(model_error or "Model not loaded.")
 
@@ -317,33 +329,25 @@ def preprocess_input(data: dict) -> pd.DataFrame:
     edu_map = {"High School": 0, "Graduate": 1, "Postgraduate": 2}
     df["Education"] = df["Education"].map(edu_map)
 
-    # 2. Binary / label encode
-    df["Gender"] = df["Gender"].map({"Male": 1, "Female": 0})
-    df["Marital_Status"] = df["Marital_Status"].map({"Married": 1, "Single": 0})
-    df["Co-Applicant"] = df["Co-Applicant"].map({"Yes": 1, "No": 0})
+    # 2. Binary / label encode using the saved encoders
+    if encoders:
+        for col, le in encoders.items():
+            if col in df.columns:
+                df[col] = le.transform(df[col].astype(str))
+    else:
+        # Fallback manual encoding if encoders are missing
+        df["Gender"] = df["Gender"].map({"Male": 1, "Female": 0})
+        df["Marital_Status"] = df["Marital_Status"].map({"Married": 1, "Single": 0})
+        df["Co-Applicant"] = df["Co-Applicant"].map({"Yes": 1, "No": 0})
+        df["Loan_Type"] = df["Loan_Type"].map({"Secured": 0, "Unsecured": 1})
 
-    # 3. Engineered features
-    df["Debt_to_Income_Ratio"] = np.where(
-        df["Annual_Income"] > 0,
-        df["Outstanding_Debt"] / df["Annual_Income"],
-        0,
-    )
-    df["Expense_to_Income_Ratio"] = np.where(
-        df["Annual_Income"] > 0,
-        (df["Monthly_Expenses"] * 12) / df["Annual_Income"],
-        0,
-    )
-    df["Loan_to_Income_Ratio"] = np.where(
-        df["Annual_Income"] > 0,
-        df["Total_Existing_Loan_Amount"] / df["Annual_Income"],
-        0,
-    )
-    df["Remaining_Income"] = df["Annual_Income"] - (df["Monthly_Expenses"] * 12) - df["Outstanding_Debt"]
-    df["Credit_Utilization"] = np.where(
-        df["Credit_Score"] > 0,
-        df["Outstanding_Debt"] / (df["Credit_Score"] * 100),
-        0,
-    )
+    # 3. Engineered features (computed on unscaled variables to match new pipeline!)
+    df["debt_to_income_ratio"] = df["Outstanding_Debt"] / (df["Annual_Income"] + 1)
+    df["expense_to_income_ratio"] = (df["Monthly_Expenses"] * 12) / (df["Annual_Income"] + 1)
+    df["existing_loan_burden"] = df["Total_Existing_Loan_Amount"] / (df["Annual_Income"] + 1)
+    df["savings_proxy"] = df["Annual_Income"] - (df["Monthly_Expenses"] * 12) - df["Outstanding_Debt"]
+    df["net_worth_indicator"] = (df["Annual_Income"] * df["Credit_Score"]) / (df["Outstanding_Debt"] + 1)
+    df["credit_risk_flag"] = (df["Credit_Score"] / 900) + df["Loan_History"] - df["Default_Risk"]
 
     # 4. One-hot encode multi-class categoricals (drop_first to match training)
     multi_class_cols = [
@@ -398,11 +402,72 @@ if submitted:
         }
 
         try:
+            # 1. Preprocess raw input
             input_df = preprocess_input(raw_input)
-            predicted_max = float(model.predict(input_df)[0])
-            predicted_max = max(predicted_max, 0)  # clamp negatives
+            
+            # 2. Scale inputs using the fitted scaler
+            if scaler is not None:
+                scaled_values = scaler.transform(input_df)
+                input_df_scaled = pd.DataFrame(scaled_values, columns=input_df.columns)
+            else:
+                input_df_scaled = input_df
 
-            approved = desired_loan_amount <= predicted_max
+            # 3. Predict raw maximum loan
+            predicted_max = float(model.predict(input_df_scaled)[0])
+            
+            # ── 🚨 Apply Business Rules & Common Sense Constraints ──
+            rejection_reason = None
+            
+            # Constraint 1: Credit Score Hard Floor
+            if credit_score < 500:
+                predicted_max = 0.0
+                rejection_reason = "Credit Score is below the minimum floor of 500."
+                
+            # Constraint 2: Credit-based Loan-to-Income (LTI) Cap (Max 40% based on dataset)
+            max_lti_ratio = 0.40
+            if credit_score < 600:
+                max_lti_ratio = 0.15      # 15% cap for poor credit
+            elif credit_score < 700:
+                max_lti_ratio = 0.25      # 25% cap for fair credit
+            elif credit_score < 800:
+                max_lti_ratio = 0.35      # 35% cap for good credit
+                
+            income_cap = annual_income * max_lti_ratio
+            
+            # Constraint 3: Debt-to-Income (DTI) Leverage Cap
+            monthly_income = annual_income / 12
+            dti = monthly_expenses / (monthly_income + 1)
+            
+            if dti > 0.50:
+                income_cap = min(income_cap, annual_income * 0.10)
+                if rejection_reason is None:
+                    rejection_reason = "High DTI ratio (monthly expenses exceed 50% of monthly income)."
+            elif dti > 0.40:
+                income_cap = min(income_cap, annual_income * 0.20)
+                
+            # Constraint 4: Outstanding Debt relative to Income
+            debt_to_income = outstanding_debt / (annual_income + 1)
+            if debt_to_income > 0.60:
+                income_cap = min(income_cap, annual_income * 0.10)
+                if rejection_reason is None:
+                    rejection_reason = "High outstanding debt relative to annual income (exceeds 60%)."
+                    
+            # Constraint 5: Extrapolation for High Incomes (since model is trained on max income of 150k)
+            if annual_income > 150000:
+                scale_factor = annual_income / 150000
+                predicted_max = predicted_max * scale_factor
+                
+            # Apply caps if credit score is valid
+            if credit_score >= 500:
+                predicted_max = min(predicted_max, income_cap)
+            else:
+                predicted_max = 0.0
+
+            # Clamp negatives and round to nearest ₹100
+            predicted_max = max(predicted_max, 0.0)
+            predicted_max = round(predicted_max, -2)
+
+            approved = (desired_loan_amount <= predicted_max) and (predicted_max > 0)
 
             st.markdown("---")
 
@@ -423,17 +488,19 @@ if submitted:
                     unsafe_allow_html=True,
                 )
             else:
+                reason_html = f"<p style='color:#f87171; font-size:0.95rem; margin-top:0.4rem;'>⚠️ Reason: {rejection_reason}</p>" if rejection_reason else ""
                 st.markdown(
                     f"""
                     <div class='result-rejected'>
                         <div class='big-emoji'>❌</div>
                         <div class='result-text rejected-text'>LOAN REJECTED</div>
                         <div class='max-loan'>Maximum Loan You Can Get: ₹{predicted_max:,.0f}</div>
+                        {reason_html}
                         <p style='color:#9ca3af;'>Your requested amount of
                         <strong style='color:#ef4444;'>₹{desired_loan_amount:,}</strong>
                         exceeds your eligibility.</p>
                         <p class='suggestion'>💡 Try reducing your loan amount to
-                        <strong>₹{predicted_max:,.0f}</strong> or improve your credit score.</p>
+                        <strong>₹{predicted_max:,.0f}</strong> or improve your credit score / reduce outstanding debt.</p>
                     </div>
                     """,
                     unsafe_allow_html=True,
@@ -462,8 +529,8 @@ if submitted:
         except Exception as exc:
             st.error(f"⚠️ Prediction failed: {exc}")
             st.info(
-                "This may happen if the model was trained with different features "
-                "or preprocessing. Please ensure the training pipeline matches."
+                "This may happen if the model bundle features or scaling parameters mismatch. "
+                "Please run main.py to train and export the updated bundle."
             )
 
 # ─────────────────────────── FOOTER ────────────────────────────────

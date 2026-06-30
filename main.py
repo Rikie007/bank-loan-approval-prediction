@@ -47,10 +47,11 @@ def main():
     approved_df = get_approved_data(df)
 
     # ── Step 3: Preprocess ─────────────────────────────────────────────────
-    print("\n⚙️  STEP 3/6: Preprocessing")
-    processed_df, encoders, scaler = preprocess_pipeline(
+    print("\n⚙️  STEP 3/6: Preprocessing (unscaled)")
+    processed_df, encoders, _ = preprocess_pipeline(
         approved_df,
-        target_col="Loan_Amount_Requested"
+        target_col="Loan_Amount_Requested",
+        scale=False
     )
 
     # ── Step 4: Feature Engineering ────────────────────────────────────────
@@ -58,15 +59,25 @@ def main():
     engineered_df = feature_engineering_pipeline(
         processed_df,
         target_col="Loan_Amount_Requested",
-        save=True
+        save=False
     )
+
+    # ── Step 4b: Scale Features ───────────────────────────────────────────
+    print("\n⚖️  STEP 4b/6: Scaling all features")
+    from src.preprocessing import scale_features
+    scaled_df, scaler = scale_features(engineered_df, target_col="Loan_Amount_Requested")
+    
+    from src.feature_engineering import save_processed_data
+    save_processed_data(scaled_df)
 
     # ── Step 5: Model Training ─────────────────────────────────────────────
     print("\n🚀 STEP 5/6: Training 7 Models")
     pipeline_results = training_pipeline(
-        engineered_df,
+        scaled_df,
         target_col="Loan_Amount_Requested",
-        tune=True
+        tune=True,
+        scaler=scaler,
+        encoders=encoders
     )
 
     # ── Step 6: Evaluation ─────────────────────────────────────────────────
